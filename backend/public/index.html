@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Substance Screening Dashboard</title>
+<style>
+  :root { --navy:#0f1f3d; --accent:#2563eb; --green:#16a34a; --red:#dc2626; --amber:#d97706; --bg:#f1f5f9; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: Arial, sans-serif; background:var(--bg); color:#1e293b; }
+  #login { max-width:340px; margin:12vh auto; background:#fff; padding:28px; border-radius:12px; box-shadow:0 4px 20px #0002; }
+  #login h2 { margin-top:0; color:var(--navy); }
+  input { width:100%; padding:10px; margin:6px 0 12px; border:1px solid #cbd5e1; border-radius:6px; }
+  button { background:var(--accent); color:#fff; border:0; padding:9px 14px; border-radius:6px; cursor:pointer; }
+  button.small { padding:5px 9px; font-size:12px; margin-right:4px; }
+  button.grey { background:#64748b; } button.warn { background:var(--amber); } button.red { background:var(--red); }
+  #app { display:none; min-height:100vh; }
+  #side { width:210px; background:var(--navy); color:#fff; position:fixed; top:0; bottom:0; padding:16px; }
+  #side h3 { font-size:15px; margin:0 0 18px; }
+  #side a { display:block; padding:10px; color:#cbd5e1; border-radius:6px; cursor:pointer; margin-bottom:4px; }
+  #side a.on, #side a:hover { background:#1e3a6b; color:#fff; }
+  #side .who { position:absolute; bottom:16px; font-size:12px; color:#94a3b8; }
+  #main { margin-left:210px; padding:22px; }
+  h2 { margin-top:0; color:var(--navy); }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:14px; margin-bottom:18px; }
+  .card { background:#fff; border-radius:10px; padding:16px; box-shadow:0 1px 6px #0001; }
+  .card .n { font-size:30px; font-weight:bold; } .card .t { font-size:13px; color:#64748b; }
+  .panel { background:#fff; border-radius:10px; padding:16px; box-shadow:0 1px 6px #0001; margin-bottom:18px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:8px; border-bottom:1px solid #e2e8f0; }
+  tr.click { cursor:pointer; } tr.click:hover { background:#f8fafc; }
+  .badge { padding:2px 8px; border-radius:10px; color:#fff; font-size:12px; }
+  .green { background:var(--green); } .red { background:var(--red); } .amber { background:var(--amber); } .grey { background:#64748b; }
+  .bar { display:grid; grid-template-columns:110px 1fr 40px; gap:8px; align-items:center; margin:5px 0; font-size:13px; }
+  .bar div { background:#e2e8f0; border-radius:4px; height:14px; } .bar i { display:block; height:14px; border-radius:4px; }
+  .muted { color:#64748b; } .err { color:var(--red); }
+  .gauges { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:14px; }
+  .big { font-size:28px; font-weight:bold; }
+  .cm { display:grid; grid-template-columns:90px 110px 110px; gap:4px; text-align:center; max-width:340px; }
+  .cm div { padding:10px; background:#e2e8f0; border-radius:4px; } .cm .hit { background:#bbf7d0; } .cm .miss { background:#fecaca; }
+  #toast { position:fixed; right:18px; bottom:18px; background:var(--red); color:#fff; padding:14px 18px; border-radius:8px; display:none; z-index:9; }
+</style>
+</head>
+<body>
+
+<div id="login">
+  <h2>Screening Dashboard</h2>
+  <p class="muted">Sign in to continue</p>
+  <input id="email" placeholder="Email" value="admin@dec.test">
+  <input id="password" type="password" placeholder="Password">
+  <button id="loginBtn">Sign in</button>
+  <p id="loginErr" class="err"></p>
+</div>
+
+<div id="app">
+  <div id="side">
+    <h3>IoT Substance Screening</h3>
+    <a data-page="overview">Overview</a>
+    <a data-page="live">Live readings</a>
+    <a data-page="alerts">Alerts</a>
+    <a data-page="inspections">Inspections</a>
+    <a data-page="model">Model performance</a>
+    <div class="who"><span id="who"></span><br><a id="logout" style="padding:0">Sign out</a></div>
+  </div>
+  <div id="main"></div>
+</div>
+<div id="toast"></div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g,
+  (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+let token = localStorage.getItem('token');
+let user = JSON.parse(localStorage.getItem('user') || 'null');
+let socket = null;
+let current = 'overview';
+
+async function api(path, opts = {}) {
+  const res = await fetch('/api' + path, {
+    method: opts.method || 'GET',
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  if (res.status === 401 && path !== '/auth/login') { logout(); throw new Error('Session expired'); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Request failed');
+  return data;
+}
+
+function badge(text, color) { return `<span class="badge ${color}">${esc(text)}</span>`; }
+const labelColor = (l) => (l === 'suspicious' ? 'red' : l === 'normal' ? 'green' : 'grey');
+const statusColor = (s) => ({ new:'amber', acknowledged:'green', escalated:'red', closed:'grey',
+                              in_progress:'amber', completed:'green', cancelled:'grey' }[s] || 'grey');
+const fmt = (d) => (d ? new Date(d).toLocaleString() : '-');
+const pct = (v) => (v === null || v === undefined ? '-' : (v * 100).toFixed(1) + '%');
+
+// ---------- login / logout ----------
+async function doLogin() {
+  $('#loginErr').textContent = '';
+  try {
+    const d = await api('/auth/login', { method: 'POST', body: { email: $('#email').value, password: $('#password').value } });
+    token = d.token; user = d.user;
+    localStorage.setItem('token', token); localStorage.setItem('user', JSON.stringify(user));
+    start();
+  } catch (e) { $('#loginErr').textContent = e.message; }
+}
+function logout() {
+  token = null; user = null;
+  localStorage.removeItem('token'); localStorage.removeItem('user');
+  if (socket) { socket.disconnect(); socket = null; }
+  $('#app').style.display = 'none'; $('#login').style.display = 'block';
+}
+$('#loginBtn').onclick = doLogin;
+$('#password').addEventListener('keydown', (e) => { if (e.key === 'Enter') doLogin(); });
+$('#logout').onclick = logout;
+
+// ---------- start ----------
+function start() {
+  $('#login').style.display = 'none'; $('#app').style.display = 'block';
+  $('#who').textContent = user.full_name + ' (' + user.role + ')';
+  socket = io();
+  socket.on('new_alert', (a) => {
+    toast('NEW ALERT: ' + a.label + ' (' + a.severity + ', confidence ' + a.confidence + ')');
+    if (current === 'alerts' || current === 'overview') show(current);
+  });
+  socket.on('reading', onReading);
+  show('overview');
+}
+document.querySelectorAll('#side a[data-page]').forEach((a) => { a.onclick = () => show(a.dataset.page); });
+
+function toast(msg) {
+  const t = $('#toast'); t.textContent = msg; t.style.display = 'block';
+  setTimeout(() => { t.style.display = 'none'; }, 6000);
+}
+
+async function show(page) {
+  current = page;
+  document.querySelectorAll('#side a[data-page]').forEach((a) => a.classList.toggle('on', a.dataset.page === page));
+  const el = $('#main');
+  el.innerHTML = '<p class="muted">Loading...</p>';
+  try { await pages[page](el); }
+  catch (e) { el.innerHTML = '<p class="err">' + esc(e.message) + '</p>'; }
+}
+
+// ---------- pages ----------
+const card = (title, n, color) => `<div class="card"><div class="n" style="color:${color || '#1e293b'}">${n}</div><div class="t">${title}</div></div>`;
+function bars(rows, labelFn, color) {
+  const max = Math.max(1, ...rows.map((r) => r.n));
+  return rows.map((r) => `<div class="bar"><span>${esc(labelFn(r))}</span><div><i style="width:${(r.n / max) * 100}%;background:${color}"></i></div><b>${r.n}</b></div>`).join('')
+    || '<p class="muted">No data yet</p>';
+}
+
+const pages = {
+  async overview(el) {
+    const s = await api('/stats/overview');
+    el.innerHTML = `<h2>Overview</h2>
+      <div class="cards">
+        ${card('Inspections today', s.inspections_today)}
+        ${card('Suspicious today', s.suspicious_today, 'var(--red)')}
+        ${card('Open alerts', s.open_alerts, 'var(--amber)')}
+        ${card('Devices online', s.devices_online, 'var(--green)')}
+      </div>
+      <div class="panel"><h3>Inspections per day (last 30 days)</h3>${bars(s.inspections_per_day, (r) => String(r.day).slice(0, 10), 'var(--accent)')}</div>
+      <div class="panel"><h3>Inspections by item category</h3>${bars(s.inspections_per_category, (r) => r.item_category, 'var(--navy)')}</div>
+      <div class="panel"><h3>Recent alerts</h3>
+        <table><tr><th>Inspection</th><th>Severity</th><th>Status</th><th>Time</th></tr>
+        ${s.recent_alerts.map((a) => `<tr><td>${esc(a.inspection_ref)}</td><td>${badge(a.severity, a.severity === 'high' ? 'red' : 'amber')}</td><td>${badge(a.status, statusColor(a.status))}</td><td>${fmt(a.created_at)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No alerts yet</td></tr>'}
+        </table></div>`;
+  },
+
+  async live(el) {
+    el.innerHTML = `<h2>Live readings</h2>
+      <p class="muted">Waiting for a device. Run: <code>python simulate_device.py --demo suspicious</code></p>
+      <div class="gauges" id="gauges"></div>
+      <div class="panel" style="margin-top:18px"><h3>Latest readings</h3>
+        <table><thead><tr><th>Time</th><th>Device</th><th>MQ-2</th><th>MQ-135</th><th>MQ-138</th><th>Temp</th><th>Humidity</th><th>Battery</th></tr></thead>
+        <tbody id="liveRows"></tbody></table></div>`;
+  },
+
+  async alerts(el) {
+    const rows = await api('/alerts');
+    el.innerHTML = `<h2>Alerts</h2><div class="panel"><table>
+      <tr><th>#</th><th>Inspection</th><th>Category</th><th>Verdict</th><th>Severity</th><th>Status</th><th>Time</th><th>Action</th></tr>
+      ${rows.map((a) => `<tr><td>${a.id}</td><td>${esc(a.inspection_ref)}</td><td>${esc(a.item_category)}</td>
+        <td>${badge(a.label, labelColor(a.label))} ${a.confidence}</td>
+        <td>${badge(a.severity, a.severity === 'high' ? 'red' : 'amber')}</td>
+        <td>${badge(a.status, statusColor(a.status))}</td><td>${fmt(a.created_at)}</td>
+        <td>${a.status === 'closed' ? '' : `<button class="small" data-act="acknowledged" data-id="${a.id}">Acknowledge</button>
+          <button class="small warn" data-act="escalated" data-id="${a.id}">Escalate</button>
+          <button class="small grey" data-act="closed" data-id="${a.id}">Close</button>`}</td></tr>`).join('') || '<tr><td colspan="8" class="muted">No alerts yet</td></tr>'}
+      </table><p id="alertMsg" class="err"></p></div>`;
+    el.querySelectorAll('button[data-act]').forEach((b) => {
+      b.onclick = async () => {
+        try { await api('/alerts/' + b.dataset.id, { method: 'PATCH', body: { status: b.dataset.act } }); show('alerts'); }
+        catch (e) { $('#alertMsg').textContent = e.message; }
+      };
+    });
+  },
+
+  async inspections(el) {
+    const rows = await api('/inspections');
+    el.innerHTML = `<h2>Inspections</h2><div class="panel"><table>
+      <tr><th>Reference</th><th>Category</th><th>Status</th><th>Verdict</th><th>Confidence</th><th>Started</th></tr>
+      ${rows.map((r) => `<tr class="click" data-id="${r.id}"><td>${esc(r.inspection_ref)}</td><td>${esc(r.item_category)}</td>
+        <td>${badge(r.status, statusColor(r.status))}</td><td>${r.label ? badge(r.label, labelColor(r.label)) : '-'}</td>
+        <td>${r.confidence ?? '-'}</td><td>${fmt(r.started_at)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No inspections yet</td></tr>'}
+      </table></div><div id="detail"></div>`;
+    el.querySelectorAll('tr.click').forEach((tr) => { tr.onclick = () => detail(tr.dataset.id); });
+  },
+
+  async model(el) {
+    const d = await api('/models/evaluation');
+    el.innerHTML = `<h2>Model performance</h2>
+      ${d.evaluation.map((m) => `<div class="panel"><h3>${esc(m.name)} v${esc(m.version)} (lab-confirmed inspections: ${m.samples})</h3>
+        <div class="cards">${card('Accuracy', pct(m.accuracy))}${card('Precision', pct(m.precision))}${card('Recall', pct(m.recall))}
+        ${card('F1 score', pct(m.f1))}${card('False-positive rate', pct(m.false_positive_rate), 'var(--red)')}${card('Avg response (ms)', m.avg_response_ms ?? '-')}</div>
+        <div class="cm"><div></div><div><b>Model: normal</b></div><div><b>Model: suspicious</b></div>
+          <div><b>Lab: negative</b></div><div class="hit">TN ${m.tn}</div><div class="miss">FP ${m.fp}</div>
+          <div><b>Lab: positive</b></div><div class="miss">FN ${m.fn}</div><div class="hit">TP ${m.tp}</div></div></div>`).join('')
+        || '<p class="muted">No lab-confirmed inspections yet. Run the simulator evaluation first.</p>'}
+      <div class="panel"><h3>Trained model records</h3><table>
+        <tr><th>Name</th><th>Version</th><th>Algorithm</th><th>Accuracy</th><th>Recall</th><th>False-positive rate</th><th>Training samples</th><th>Active</th></tr>
+        ${d.models.map((m) => `<tr><td>${esc(m.name)}</td><td>${esc(m.version)}</td><td>${esc(m.algorithm)}</td>
+          <td>${m.accuracy ?? '-'}</td><td>${m.recall_score ?? '-'}</td><td>${m.false_positive_rate ?? '-'}</td>
+          <td>${m.training_samples ?? '-'}</td><td>${m.is_active ? 'yes' : 'no'}</td></tr>`).join('')}</table></div>`;
+  },
+};
+
+async function detail(id) {
+  const d = await api('/inspections/' + id);
+  const i = d.inspection, c = d.classification;
+  $('#detail').innerHTML = `<div class="panel"><h3>${esc(i.inspection_ref)}</h3>
+    <p>Item: <b>${esc(i.item_category)}</b> ${esc(i.item_description || '')} | Officer: ${esc(i.officer_name)} | Device: ${esc(i.device_uid)}</p>
+    <p>Location: ${esc(i.latitude)}, ${esc(i.longitude)} | Readings stored: <b>${d.readings.length}</b></p>
+    <p>Verdict: ${c ? badge(c.label, labelColor(c.label)) + ' confidence ' + c.confidence + ' | model time ' + c.response_time_ms + ' ms' : '<span class="muted">not completed yet</span>'}</p>
+    <p>Lab result: ${d.lab_result ? badge(d.lab_result.outcome, d.lab_result.outcome === 'positive' ? 'red' : 'green') : '<span class="muted">none yet</span>'}</p>
+    <h4>Chain of custody</h4><table><tr><th>#</th><th>Action</th><th>Notes</th><th>Time</th><th>Hash (start)</th></tr>
+    ${d.evidence.map((e) => `<tr><td>${e.id}</td><td>${esc(e.action)}</td><td>${esc(e.notes || '')}</td><td>${fmt(e.created_at)}</td><td><code>${esc(String(e.record_hash).slice(0, 12))}</code></td></tr>`).join('')}</table>
+    <p><button id="verifyBtn">Verify evidence integrity</button> <span id="verifyOut"></span></p></div>`;
+  $('#verifyBtn').onclick = async () => {
+    try {
+      const v = await api('/evidence/' + id + '/verify');
+      $('#verifyOut').innerHTML = v.valid
+        ? badge('INTACT: all ' + v.entries + ' records match', 'green')
+        : badge('TAMPERED at record ' + v.broken_at_record + ': ' + v.reason, 'red');
+    } catch (e) { $('#verifyOut').textContent = e.message; }
+  };
+}
+
+function gauge(label, v, max, color) {
+  return `<div class="card"><div class="t">${label}</div><div class="big">${v}</div>
+    <div class="bar" style="grid-template-columns:1fr"><div><i style="width:${Math.min(100, (v / max) * 100)}%;background:${color}"></i></div></div></div>`;
+}
+function onReading(r) {
+  if (current !== 'live') return;
+  $('#gauges').innerHTML = gauge('MQ-2', r.mq2_value, 600, 'var(--accent)') + gauge('MQ-135', r.mq135_value, 400, 'var(--accent)')
+    + gauge('MQ-138', r.mq138_value, 300, 'var(--accent)') + gauge('Temperature (C)', r.temperature_c, 50, 'var(--amber)')
+    + gauge('Humidity (%)', r.humidity_pct, 100, 'var(--green)');
+  const tb = $('#liveRows');
+  tb.insertAdjacentHTML('afterbegin', `<tr><td>${new Date().toLocaleTimeString()}</td><td>${esc(r.device_uid)}</td><td>${esc(r.mq2_value)}</td><td>${esc(r.mq135_value)}</td><td>${esc(r.mq138_value)}</td><td>${esc(r.temperature_c)}</td><td>${esc(r.humidity_pct)}</td><td>${esc(r.battery_level)}</td></tr>`);
+  while (tb.rows.length > 15) tb.deleteRow(-1);
+}
+
+if (token && user) start();
+</script>
+</body>
+</html>

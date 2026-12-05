@@ -1,0 +1,2 @@
+# holds the live simulator device's secret key
+.live_device.json
